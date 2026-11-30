@@ -172,10 +172,11 @@ impl StreamAccumulator {
                 }
 
                 if let Some(ContentPart::Audio {
-                    source: MediaSource::Base64 {
-                        data: existing_data,
-                        ..
-                    },
+                    source:
+                        MediaSource::Base64 {
+                            data: existing_data,
+                            ..
+                        },
                     transcript: existing_transcript,
                 }) = self.parts.last_mut()
                 {

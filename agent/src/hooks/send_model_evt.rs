@@ -49,11 +49,14 @@ impl LifeCycleHook for SendModelEvtHook {
                 Some(StreamEvent::Part(part)) => Some(AgentActorEvent::PartCompleted(part.clone())),
                 _ => None,
             },
-            LifeCycle::AfterCallModel => ctx.frame.model_output.as_ref().map(|output| {
-                AgentActorEvent::StepCompleted {
-                    message: output.message.clone(),
-                }
-            }),
+            LifeCycle::AfterCallModel => {
+                ctx.frame
+                    .model_output
+                    .as_ref()
+                    .map(|output| AgentActorEvent::StepCompleted {
+                        message: output.message.clone(),
+                    })
+            }
             _ => None,
         };
 

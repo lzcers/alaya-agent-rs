@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use crate::transport::{BodyStream, HttpRequest, HttpResponse, HttpTransport, SseEvent, Transport, sse};
+use crate::transport::{
+    BodyStream, HttpRequest, HttpResponse, HttpTransport, SseEvent, Transport, sse,
+};
 use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::header::CONTENT_TYPE;
@@ -144,12 +146,11 @@ async fn events_frames_a_chunked_body() {
 
 #[tokio::test]
 async fn events_flushes_trailing_event_without_blank_line() {
-    let parsed: Vec<String> =
-        collect_sse(vec![Bytes::from_static(b"data: {\"last\":true}")])
-            .await
-            .into_iter()
-            .map(|e| e.data)
-            .collect();
+    let parsed: Vec<String> = collect_sse(vec![Bytes::from_static(b"data: {\"last\":true}")])
+        .await
+        .into_iter()
+        .map(|e| e.data)
+        .collect();
 
     assert_eq!(parsed, vec!["{\"last\":true}"]);
 }

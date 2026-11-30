@@ -177,7 +177,9 @@ fn compress_conversation_messages(
                         .iter()
                         .any(|part| !matches!(part, ContentPart::ToolCall(_)) && !part.is_empty());
                     if !has_visible_content {
-                        message.content.insert(0, ContentPart::text(REASONING_CLEARED));
+                        message
+                            .content
+                            .insert(0, ContentPart::text(REASONING_CLEARED));
                     }
                 }
                 compressed.push(message);

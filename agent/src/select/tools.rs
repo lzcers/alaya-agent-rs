@@ -5,9 +5,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::filesystem::FsSelector;
-use crate::select::{
-    FileSelector, GrepRequest, ListDirRequest, ReadFileRequest, SelectConfig,
-};
+use crate::select::{FileSelector, GrepRequest, ListDirRequest, ReadFileRequest, SelectConfig};
 use crate::{GenericToolExecutor, Tool, ToolDef, ToolExecutorError};
 
 #[derive(Debug, Clone)]

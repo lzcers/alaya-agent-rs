@@ -3,9 +3,7 @@
 use serde_json::Value;
 use tracing::warn;
 
-use crate::capability::{
-    GenerateRequest, ModelError, ReasoningConfig, TextFormat, ToolChoice,
-};
+use crate::capability::{GenerateRequest, ModelError, ReasoningConfig, TextFormat, ToolChoice};
 use crate::message::{
     ContentPart, MediaSource, Message, MessageRole, Modality, ToolCall, audio_format_to_mime,
     mime_to_audio_format,
