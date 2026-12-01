@@ -1,6 +1,7 @@
-use std::ops::ControlFlow;
-
-use alaya_agent::{AgentHook, AgentLoopConfig, AgentTool, LoopOutcome, ToolResult, agent_loop};
+use alaya_agent::{
+    AgentHook, AgentLoopConfig, AgentTool, LoopOutcome, StepOutcome, ToolResult, agent_loop,
+    agent_step,
+};
 use alaya_model::{
     ContentPart, FinishReason, GenerateCapability, GenerateRequest, GenerateResponse,
     GenerateStream, Message, ModelError, PartDelta, StreamEvent, ToolCall, ToolDef,
@@ -70,6 +71,14 @@ impl GenerateCapability for ScriptedModel {
 
 struct EchoTool(ToolDef);
 
+fn echo_tool() -> EchoTool {
+    EchoTool(ToolDef {
+        name: "echo".into(),
+        description: "Echo the value".into(),
+        parameters: json!({ "type": "object", "properties": { "value": { "type": "string" } } }),
+    })
+}
+
 #[async_trait]
 impl AgentTool for EchoTool {
     fn definition(&self) -> &ToolDef {
@@ -91,11 +100,6 @@ struct RecordingHook {
 
 #[async_trait]
 impl AgentHook for RecordingHook {
-    async fn before_turn(&mut self, _: usize, _: &[Message]) -> ControlFlow<String> {
-        self.trace.push("before turn");
-        ControlFlow::Continue(())
-    }
-
     async fn before_model(&mut self, request: &mut GenerateRequest) {
         self.trace.push("before model");
         request.messages.insert(0, Message::system("request scope"));
@@ -112,10 +116,6 @@ impl AgentHook for RecordingHook {
             StreamEvent::Finished { .. } => "finished",
             other => panic!("unexpected event {other:?}"),
         });
-    }
-
-    async fn after_model(&mut self, _: &GenerateResponse) {
-        self.trace.push("after model");
     }
 
     async fn before_tool(&mut self, call: &ToolCall, arguments: &mut Value) -> Result<(), String> {
@@ -138,19 +138,11 @@ impl AgentHook for RecordingHook {
             Err(_) => self.trace.push("tool rejected"),
         }
     }
-
-    async fn after_turn(&mut self, _: usize, _: &[Message]) {
-        self.trace.push("after turn");
-    }
 }
 
 #[tokio::test]
 async fn hooks_control_requests_and_tool_results_across_turns() {
-    let tool = EchoTool(ToolDef {
-        name: "echo".into(),
-        description: "Echo the value".into(),
-        parameters: json!({ "type": "object", "properties": { "value": { "type": "string" } } }),
-    });
+    let tool = echo_tool();
     let mut hook = RecordingHook::default();
     let mut messages = vec![Message::user("Run both calls")];
     let outcome = agent_loop(
@@ -174,24 +166,50 @@ async fn hooks_control_requests_and_tool_results_across_turns() {
     assert_eq!(
         hook.trace,
         [
-            "before turn",
             "before model",
             "allowed call",
             "denied call",
             "finished",
-            "after model",
             "allow",
             "tool succeeded",
             "deny",
             "tool rejected",
-            "after turn",
-            "before turn",
             "before model",
             "first delta",
             "second delta",
             "finished",
-            "after model",
-            "after turn",
         ]
     );
+}
+
+#[tokio::test]
+async fn agent_step_returns_after_committing_one_model_response_and_its_tool_results() {
+    let mut config = AgentLoopConfig::new("model");
+    config.max_turns = 0;
+    let tool = echo_tool();
+    let tools: &[&dyn AgentTool] = &[&tool];
+    let mut hook = RecordingHook::default();
+    let hooks: &mut [&mut dyn AgentHook] = &mut [&mut hook];
+    let mut messages = vec![Message::user("Run both calls")];
+
+    let first = agent_step(&ScriptedModel, &config, &mut messages, tools, hooks)
+        .await
+        .unwrap();
+    let StepOutcome::Continue(response) = first else {
+        panic!("expected a tool turn")
+    };
+    assert_eq!(response.finish_reason, Some(FinishReason::ToolCalls));
+    assert_eq!(messages, first_turn_history());
+    assert_eq!(response.message, messages[1]);
+
+    let second = agent_step(&ScriptedModel, &config, &mut messages, tools, hooks)
+        .await
+        .unwrap();
+    let StepOutcome::Completed(response) = second else {
+        panic!("expected a final response")
+    };
+    assert_eq!(response.message, Message::assistant("done"));
+    let mut expected = first_turn_history();
+    expected.push(response.message);
+    assert_eq!(messages, expected);
 }

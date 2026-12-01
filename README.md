@@ -11,8 +11,8 @@
 - **统一多模态内容 IR** —— 所有角色（System / User / Assistant / Tool）共享统一的 `ContentPart` 与 `MediaSource`（Text / Image / Audio / Video / File / Reasoning+Signature / ToolCall / 多模态 ToolResult），支持任意模态输入与输出
 - **事件化流式接口** —— `BoxStream<'static, Result<StreamEvent, ModelError>>` 显式传播流内错误，统一承载文本、推理、推理签名、音频流、图片与工具调用，并正确捕获尾部 `Usage`
 - **多厂商接入友好** —— 内置 `Auth::Bearer` / `Header` / `QueryParam` / `Custom(RequestAuth)` 动态签名钩子；OpenAI 兼容厂商一行接入，自有协议厂商仅需实现 1 个 `GenerateCapability`
-- **无状态 Agent Loop** —— 每轮调用模型，按响应中的顺序执行工具，把助手消息和工具结果写回调用方的消息列表，再进入下一轮。
-- **生命周期钩子** —— `AgentHook` 支持提前结束循环、调整模型请求、观察流事件、检查工具参数和修改工具结果。
+- **无状态 Agent Loop** —— `agent_step` 运行一轮模型调用，按顺序执行该轮工具并将消息写回调用方的历史。`agent_loop` 根据每轮结果决定是否再次调用 `agent_step`。
+- **生命周期钩子** —— `AgentHook` 支持调整模型请求、观察流事件、检查工具参数和修改工具结果。
 
 ## Workspace 结构
 
@@ -20,18 +20,19 @@
 
 ```text
 ├── model/   # alaya-model：transport / providers / protocols / capability / router / endpoints / message / usage
-└── agent/   # alaya-agent（依赖 alaya-model）：agent_loop / AgentTool / AgentHook
+└── agent/   # alaya-agent（依赖 alaya-model）：agent_loop / agent_step / AgentTool / AgentHook
 ```
 
 ## 架构
 
 ```text
 调用方持有 Vec<Message>、工具和钩子
-  └─ agent_loop
-      ├─ AgentHook           在每轮对应阶段调用
-      ├─ AgentTool           按名称执行工具
-      └─ GenerateCapability  调用端点或 ModelRouter
-          └─ 协议适配器 → Provider → Transport
+  └─ agent_loop              管理轮次与上限
+      └─ agent_step          执行一轮，调用方也可直接使用
+          ├─ AgentHook           在本轮对应阶段调用
+          ├─ AgentTool           按名称执行工具
+          └─ GenerateCapability  调用端点或 ModelRouter
+              └─ 协议适配器 → Provider → Transport
 ```
 
 各层职责与依赖方向：
@@ -49,21 +50,23 @@
 
 ## 快速开始
 
-### 运行 Agent 并观察每轮结果
+### 运行 Agent 并记录模型用量
 
 设置 `DEEPSEEK_API_KEY`。示例使用 `tokio` 运行异步入口，使用 `async-trait` 实现钩子。
 
 ```rust
 use alaya_agent::{AgentHook, AgentLoopConfig, LoopOutcome, agent_loop};
-use alaya_model::{Message, ModelError, endpoints::deepseek_from_env};
+use alaya_model::{Message, ModelError, StreamEvent, endpoints::deepseek_from_env};
 use async_trait::async_trait;
 
-struct TurnLog;
+struct UsageLog;
 
 #[async_trait]
-impl AgentHook for TurnLog {
-    async fn after_turn(&mut self, turn: usize, messages: &[Message]) {
-        eprintln!("第 {turn} 轮结束，历史共 {} 条消息", messages.len());
+impl AgentHook for UsageLog {
+    async fn on_model_event(&mut self, event: &StreamEvent) {
+        if let StreamEvent::Usage(usage) = event {
+            eprintln!("本次模型调用使用了 {} 个 token", usage.total_tokens);
+        }
     }
 }
 
@@ -72,18 +75,33 @@ async fn main() -> Result<(), ModelError> {
     let model = deepseek_from_env()?;
     let config = AgentLoopConfig::new("deepseek-chat");
     let mut messages = vec![Message::user("用一句话解释 SSE。")];
-    let mut log = TurnLog;
+    let mut log = UsageLog;
 
     match agent_loop(model.as_ref(), &config, &mut messages, &[], &mut [&mut log]).await? {
         LoopOutcome::Completed(response) => println!("{}", response.message.text()),
         LoopOutcome::MaxTurns => eprintln!("已达到轮次上限"),
-        LoopOutcome::Stopped(reason) => eprintln!("{reason}"),
     }
     Ok(())
 }
 ```
 
-要继续对话，向同一个 `messages` 追加用户消息后再次调用。`config.max_turns` 限制单次运行的轮数，默认值为 10。`config.generate` 使用模型层的 `GenerateConfig`。
+要继续对话，向同一个 `messages` 追加用户消息后再次调用。`agent_loop` 用 `config.max_turns` 限制本次运行的轮数，默认值为 10。`config.generate` 使用模型层的 `GenerateConfig`。
+
+### 由宿主调度下一轮
+
+宿主可以在每轮结束后读取模型响应、保存消息历史并决定何时继续。例如在上例的 `main` 中，将 `agent_loop` 的 `match` 替换为一次单轮调用。
+
+```rust
+use alaya_agent::{StepOutcome, agent_step};
+
+match agent_step(model.as_ref(), &config, &mut messages, &[], &mut [&mut log]).await? {
+    StepOutcome::Continue(response) => {
+        // 工具结果已写入 messages。下次调用 agent_step 时直接传回这份历史。
+        eprintln!("本轮请求了 {} 次工具调用", response.message.tool_calls().len());
+    }
+    StepOutcome::Completed(response) => println!("{}", response.message.text()),
+}
+```
 
 ### 工具和钩子
 
@@ -93,13 +111,10 @@ async fn main() -> Result<(), ModelError> {
 
 | 钩子 | 时机与作用 |
 |------|------------|
-| `before_turn` | 读取从 1 开始的轮次和消息历史，返回 `ControlFlow::Break(reason)` 可结束运行 |
 | `before_model` | 修改本轮发给模型的 `GenerateRequest` |
 | `on_model_event` | 按接收顺序观察 `StreamEvent` |
-| `after_model` | 读取聚合后的 `GenerateResponse` |
 | `before_tool` | 检查原始调用，修改传给工具的参数，或返回 `Err(reason)` 拒绝该调用 |
 | `after_tool` | 修改即将写入历史的 `ToolResult` |
-| `after_turn` | 本轮消息和工具结果写入后读取完整历史 |
 
 ### 最简示例：文本对话（仅依赖 `alaya-model`）
 
@@ -219,7 +234,7 @@ let audio_resp = router
 | `alaya-model` | `providers` | 厂商身份：`Provider`、`Auth`、`RequestAuth` |
 | `alaya-model` | `transport` | 传输层：`Transport` trait、`HttpTransport`、`HttpRequest` / `HttpResponse`、`SseEvent`、`TransportError` |
 | `alaya-model` | `router` | 分发层：`ModelRouter`、`ModelRoute`（能力画像校验、逻辑名/别名映射、主备切换） |
-| `alaya-agent` | `agent_loop`、`AgentTool`、`AgentHook` | 单次运行的模型调用与工具循环、生命周期回调 |
+| `alaya-agent` | `agent_loop`、`agent_step`、`AgentTool`、`AgentHook` | 单轮执行、多轮调度、工具与生命周期回调 |
 
 ## 环境变量
 
