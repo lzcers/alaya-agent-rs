@@ -7,8 +7,8 @@
 //! `function.arguments` 字符串、流式增量里的 `index`、`type: "function"` 等
 //! 形状差异由协议层负责翻译（见 [`crate::protocols::openai::types::ToolCall`]）。
 //!
-//! 工具**执行**侧的类型（`Tool`、`ToolRegistry`、`GenericToolExecutor`、
-//! `ToolResult`）留在上层 `alaya-agent`——那才是编排层的职责。
+//! 上层 `alaya-agent` 通过 `AgentTool` 暴露工具定义并执行调用，
+//! 由 `agent_loop` 将执行结果关联到原始调用并写入消息历史。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

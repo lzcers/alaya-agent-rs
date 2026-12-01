@@ -174,7 +174,7 @@ impl OutputSpec {
 
 /// 可复用的生成配置（输出规范、采样参数、推理策略与厂商扩展槽）。
 ///
-/// 与单次调用载荷（`messages` / `tools`）分离，供 `AgentActor`、摘要压缩器及业务场景直接持有复用。
+/// 与单次调用载荷（`messages` / `tools`）分离，可跨多轮模型请求复用。
 #[derive(Debug, Clone, Default)]
 pub struct GenerateConfig {
     /// 期望的输出模态与专属参数；为空时默认纯文本（`[OutputSpec::text()]`）。

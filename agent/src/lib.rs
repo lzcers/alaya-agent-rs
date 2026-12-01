@@ -1,35 +1,9 @@
-pub use alaya_model;
+//! 无状态的 Agent 循环。调用方持有消息历史、工具和钩子。
 
-pub mod agent_actor;
-pub mod agent_state;
-pub mod compress;
-pub mod context;
-pub mod filesystem;
-pub mod hooks;
-pub mod memory;
-pub mod select;
-pub mod tools;
+mod agent_loop;
+mod hooks;
+mod tool;
 
-pub use agent_actor::{
-    AgentActor, AgentActorBuilder, AgentActorCommand, AgentActorEvent, AgentActorHandle,
-    AgentError, StepResult,
-};
-pub use agent_state::{AgentState, AgentTerminalReason, JobState, Metrics};
-pub use compress::{
-    CompressionError, ConversationRule, GenerateSummaryModel, LayerAction, LayerRule,
-    LayerSelector, ModelCompression, RuleCompression, SummaryModel,
-};
-pub use context::{Context, Layer, LayerKind, LayerMeta};
-pub use filesystem::{FsMemoryStore, FsSelector};
-pub use memory::{
-    DirectoryListing, FileSnapshot, LineRange, MemoryConfig, MemoryEntry, MemoryError, MemoryStore,
-    MemoryToolConfig, MemoryView, register_memory_tools,
-};
-pub use select::{
-    FileContent, FileEntry, FileSelector, FindRequest, GrepMatch, GrepRequest, ListDirRequest,
-    ReadFileRequest, SelectConfig, SelectError, SelectToolConfig, register_select_tools,
-};
-pub use tools::{
-    GenericToolExecutor, Tool, ToolCall, ToolDef, ToolExecutor, ToolExecutorError, ToolRegistry,
-    ToolResult, execute_tool, execute_tools,
-};
+pub use agent_loop::{AgentLoopConfig, LoopOutcome, agent_loop};
+pub use hooks::AgentHook;
+pub use tool::{AgentTool, ToolResult};

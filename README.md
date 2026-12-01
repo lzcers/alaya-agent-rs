@@ -3,7 +3,7 @@
 > "What I cannot create, I do not understand."  
 > —— Richard Feynman
 
-一个用 Rust 编写的 LLM Agent 框架，从零实现了传输层、厂商认证、协议层、统一多模态能力层、Model Router、Tool、Context、Lifecycle Hook 等核心组件。
+一个用 Rust 编写的 LLM Agent 框架。`alaya-model` 提供统一多模态模型接口，`alaya-agent` 提供可直接调用的无状态 `agent_loop`。调用方持有消息历史，可以在每次运行时传入工具和生命周期钩子。
 
 ## 特性
 
@@ -11,12 +11,8 @@
 - **统一多模态内容 IR** —— 所有角色（System / User / Assistant / Tool）共享统一的 `ContentPart` 与 `MediaSource`（Text / Image / Audio / Video / File / Reasoning+Signature / ToolCall / 多模态 ToolResult），支持任意模态输入与输出
 - **事件化流式接口** —— `BoxStream<'static, Result<StreamEvent, ModelError>>` 显式传播流内错误，统一承载文本、推理、推理签名、音频流、图片与工具调用，并正确捕获尾部 `Usage`
 - **多厂商接入友好** —— 内置 `Auth::Bearer` / `Header` / `QueryParam` / `Custom(RequestAuth)` 动态签名钩子；OpenAI 兼容厂商一行接入，自有协议厂商仅需实现 1 个 `GenerateCapability`
-- **分层上下文** —— System / Soul / User / Memory / Conversation / Custom 层，按优先级排序，支持合并与序列化
-- **生命周期 Hook 系统** —— 7 个阶段（BeforeStep → BeforeCallModel → OnModelEvent → AfterCallModel → BeforeCallTools → AfterCallTools → AfterStep），可插拔扩展
-- **工具调用** —— 并行执行、超时控制、JSON Schema 参数定义、自动注册
-- **Actor 模型** —— 后台异步循环，支持暂停 / 恢复 / 取消 / 人工介入（ask_user）
-- **上下文压缩** —— 规则压缩（drop / clear / trim / replace）和模型摘要压缩
-- **完整指标追踪** —— 时间线、迭代次数、Token 用量、延迟、工具调用统计、错误记录
+- **无状态 Agent Loop** —— 每轮调用模型，按响应中的顺序执行工具，把助手消息和工具结果写回调用方的消息列表，再进入下一轮。
+- **生命周期钩子** —— `AgentHook` 支持提前结束循环、调整模型请求、观察流事件、检查工具参数和修改工具结果。
 
 ## Workspace 结构
 
@@ -24,47 +20,18 @@
 
 ```text
 ├── model/   # alaya-model：transport / providers / protocols / capability / router / endpoints / message / usage
-└── agent/   # alaya-agent（依赖 alaya-model）：AgentActor / Context / Hooks / Tools / Compress / Memory / Select
+└── agent/   # alaya-agent（依赖 alaya-model）：agent_loop / AgentTool / AgentHook
 ```
 
 ## 架构
 
-```
-┌──────────────────────────────────────────────────────┐
-│                     AgentActor                        │
-│  ┌───────────┐  ┌──────────────┐  ┌──────────────┐   │
-│  │  Context   │  │ AgentState   │  │   Metrics    │   │
-│  │ (分层上下文) │  │ (状态 + 指标) │  │ (运行统计)    │   │
-│  └───────────┘  └──────────────┘  └──────────────┘   │
-│         │                                            │
-│    ┌────▼─────────────────────────────┐              │
-│    │       StepLifeCycle (7 阶段)      │              │
-│    └────┬──────────────┬───────────────┘              │
-│         │              │                              │
-│    ┌────▼──────────┐ ┌─▼────────┐                     │
-│    │GenerateCap    │ │ToolExec  │                     │
-│    │(统一多模态域接口)│ │ (工具)    │                     │
-│    └────┬──────────┘ └──────────┘                     │
-└─────────┼────────────────────────────────────────────┘
-          │
-    ┌─────▼───────────────────────────┐
-    │  ModelRouter                     │  分发层：逻辑名 → ModelRoute（上游名 + ModelProfile + 主备）
-    └─────┬───────────────────────────┘
-          │
-    ┌─────▼───────────────────────────┐
-    │  协议层（统一实现 GenerateCap）   │
-    │  OpenAiCompatible  /chat/…       │  → 文本 / 视觉 / 音频 / 多模态对话
-    │  OpenRouterImages  /images       │  → 专用图片端点
-    └─────┬───────────────────────────┘
-          │
-    ┌─────▼───────────────────────────┐
-    │  Provider（值）                   │  厂商身份：transport + base_url + headers + Auth
-    └─────┬───────────────────────────┘
-          │
-    ┌─────▼───────────────────────────┐
-    │  Transport（trait）               │  传输层：send(HttpRequest) -> HttpResponse
-    │  HttpTransport + SSE(event/data) │  字节流收发，不认识厂商与业务
-    └──────────────────────────────────┘
+```text
+调用方持有 Vec<Message>、工具和钩子
+  └─ agent_loop
+      ├─ AgentHook           在每轮对应阶段调用
+      ├─ AgentTool           按名称执行工具
+      └─ GenerateCapability  调用端点或 ModelRouter
+          └─ 协议适配器 → Provider → Transport
 ```
 
 各层职责与依赖方向：
@@ -82,20 +49,69 @@
 
 ## 快速开始
 
+### 运行 Agent 并观察每轮结果
+
+设置 `DEEPSEEK_API_KEY`。示例使用 `tokio` 运行异步入口，使用 `async-trait` 实现钩子。
+
+```rust
+use alaya_agent::{AgentHook, AgentLoopConfig, LoopOutcome, agent_loop};
+use alaya_model::{Message, ModelError, endpoints::deepseek_from_env};
+use async_trait::async_trait;
+
+struct TurnLog;
+
+#[async_trait]
+impl AgentHook for TurnLog {
+    async fn after_turn(&mut self, turn: usize, messages: &[Message]) {
+        eprintln!("第 {turn} 轮结束，历史共 {} 条消息", messages.len());
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), ModelError> {
+    let model = deepseek_from_env()?;
+    let config = AgentLoopConfig::new("deepseek-chat");
+    let mut messages = vec![Message::user("用一句话解释 SSE。")];
+    let mut log = TurnLog;
+
+    match agent_loop(model.as_ref(), &config, &mut messages, &[], &mut [&mut log]).await? {
+        LoopOutcome::Completed(response) => println!("{}", response.message.text()),
+        LoopOutcome::MaxTurns => eprintln!("已达到轮次上限"),
+        LoopOutcome::Stopped(reason) => eprintln!("{reason}"),
+    }
+    Ok(())
+}
+```
+
+要继续对话，向同一个 `messages` 追加用户消息后再次调用。`config.max_turns` 限制单次运行的轮数，默认值为 10。`config.generate` 使用模型层的 `GenerateConfig`。
+
+### 工具和钩子
+
+工具实现 `AgentTool`，用 `definition()` 声明名称、描述及参数的 JSON Schema，在 `execute(arguments)` 中返回内容块或错误说明。将工具引用作为第四个参数传入 `agent_loop`。同一条助手消息中的工具调用按顺序执行，每份结果都关联原始调用 ID。
+
+每个 `AgentHook` 只需实现关心的方法。多个钩子按传入顺序调用。
+
+| 钩子 | 时机与作用 |
+|------|------------|
+| `before_turn` | 读取从 1 开始的轮次和消息历史，返回 `ControlFlow::Break(reason)` 可结束运行 |
+| `before_model` | 修改本轮发给模型的 `GenerateRequest` |
+| `on_model_event` | 按接收顺序观察 `StreamEvent` |
+| `after_model` | 读取聚合后的 `GenerateResponse` |
+| `before_tool` | 检查原始调用，修改传给工具的参数，或返回 `Err(reason)` 拒绝该调用 |
+| `after_tool` | 修改即将写入历史的 `ToolResult` |
+| `after_turn` | 本轮消息和工具结果写入后读取完整历史 |
+
 ### 最简示例：文本对话（仅依赖 `alaya-model`）
 
 ```rust
 use alaya_model::{
-    Message,
-    capability::{GenerateCapability, GenerateRequest, ModelProfile},
+    GenerateCapability, GenerateRequest, Message, ModelProfile, ModelRouter,
     endpoints::deepseek_from_env,
-    router::ModelRouter,
 };
-use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Arc::new(deepseek_from_env()?);
+    let model = deepseek_from_env()?;
     let mut router = ModelRouter::new();
     router.register("deepseek-chat", ModelProfile::text(), model);
 
@@ -115,17 +131,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 use alaya_model::{
-    Message,
-    capability::{GenerateCapability, GenerateRequest, ModelProfile, PartDelta, StreamEvent},
+    GenerateCapability, GenerateRequest, Message, ModelProfile, ModelRouter, PartDelta, StreamEvent,
     endpoints::openrouter_from_env,
-    router::ModelRouter,
 };
 use futures::StreamExt;
-use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Arc::new(openrouter_from_env()?);
+    let model = openrouter_from_env()?;
     let mut router = ModelRouter::new();
     router.register("google/gemini-2.5-flash", ModelProfile::omni(), model);
 
@@ -152,15 +165,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust
 use alaya_model::{
-    capability::{
-        AudioOptions, GenerateCapability, GenerateRequest, ImageOptions, ModelProfile,
-    },
+    AudioOptions, GenerateCapability, GenerateRequest, ImageOptions, ModelProfile, ModelRouter,
     endpoints::openrouter_from_env,
-    router::ModelRouter,
 };
-use std::sync::Arc;
 
-let model = Arc::new(openrouter_from_env()?);
+let model = openrouter_from_env()?;
 let mut router = ModelRouter::new();
 router.register(
     "black-forest-labs/flux.2-klein-4b",
@@ -197,7 +206,7 @@ let audio_resp = router
 | 厂商情况 | 需要实现 | 代码 |
 |----------|----------|------|
 | **兼容 OpenAI** | **0 个 trait** | `endpoints::openai_compatible(name, key, base_url)` |
-| **自有协议**（Anthropic / Gemini / Bedrock） | **1 个 `GenerateCapability` trait**；认证由 `Provider::with_header_auth` / `with_query_auth` / `with_auth(Auth::Custom(...))` 承担 | 见 `model/tests/custom_vendor.rs` |
+| **自有协议**（Anthropic / Gemini / Bedrock） | **1 个 `GenerateCapability` trait**；认证由 `Provider::with_header_auth` / `with_query_auth` / `with_auth(Auth::Custom(...))` 承担 | 见 `model/tests/unit/custom_vendor.rs` |
 
 ## 模块说明
 
@@ -210,7 +219,7 @@ let audio_resp = router
 | `alaya-model` | `providers` | 厂商身份：`Provider`、`Auth`、`RequestAuth` |
 | `alaya-model` | `transport` | 传输层：`Transport` trait、`HttpTransport`、`HttpRequest` / `HttpResponse`、`SseEvent`、`TransportError` |
 | `alaya-model` | `router` | 分发层：`ModelRouter`、`ModelRoute`（能力画像校验、逻辑名/别名映射、主备切换） |
-| `alaya-agent` | `agent_actor` / `context` / `hooks` / `tools` / `compress` / `memory` / `select` | Agent 编排层：`Context`、`AgentActor`、Lifecycle Hooks、工具执行、上下文压缩、记忆与文件选择 |
+| `alaya-agent` | `agent_loop`、`AgentTool`、`AgentHook` | 单次运行的模型调用与工具循环、生命周期回调 |
 
 ## 环境变量
 
