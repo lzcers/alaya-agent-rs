@@ -26,6 +26,7 @@ pub async fn agent_step(
     tools: &[&dyn AgentTool],
     hooks: &mut [&mut dyn AgentHook],
 ) -> Result<StepOutcome, ModelError> {
+    // 组装 tool definitions
     let mut names = HashSet::new();
     let mut definitions = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -40,6 +41,7 @@ pub async fn agent_step(
     }
     let definitions = (!definitions.is_empty()).then_some(definitions);
 
+    // 发起模型调用请求
     let mut request = GenerateRequest::new(&config.model, messages.clone())
         .with_config(config.generate.clone())
         .with_tools(definitions);
@@ -48,6 +50,8 @@ pub async fn agent_step(
     }
     let available_tools = offered_tools(tools, &request);
     let response = generate(model, request, hooks).await?;
+
+    // 发起工具调用请求
     let calls = validate_tool_calls(&response)?;
     let mut results = Vec::with_capacity(calls.len());
     for call in calls {
